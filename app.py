@@ -18,18 +18,37 @@ CLOSE=re.compile(r"^/close\s+#?(XAUUSDT|XAGUSDT|TSLAUSDT|NVDAUSDT)\s*$",re.I)
 SYMBOL=re.compile(r"(?m)^Symbol:\s*(XAUUSDT(?:\.P)?|XAGUSDT(?:\.P)?|TSLAUSDT(?:\.P)?|NVDAUSDT(?:\.P)?)\s*$",re.I)
 ENTRY=re.compile(r"(?m)^\s*(?:🟢|🔴)?\s*(LONG|SHORT)\s+ENTRY\s*$",re.I)
 META=re.compile(r"^__FB_([A-Z_]+)__=(.*)$")
-sent={}
-inflight=set()
-guard=asyncio.Lock()
-symbol_locks={s:asyncio.Lock() for s in ('XAUUSDT','XAGUSDT','TSLAUSDT','NVDAUSDT')}
-client=None
+# Each market has one sender so its alerts leave in arrival order.
+SYMBOLS = ("XAUUSDT", "XAGUSDT", "TSLAUSDT", "NVDAUSDT")
+DEDUP_SECONDS = 180
+MAX_QUEUE_AGE = 30
+queues = {}
+receipts = {}
+accepting = False
+client = None
+logging.getLogger("httpx").setLevel(logging.WARNING)  # Bot URLs contain credentials.
 
 @asynccontextmanager
 async def lifespan(app):
-    global client
-    client=httpx.AsyncClient(timeout=httpx.Timeout(1.35,connect=0.65),limits=httpx.Limits(max_keepalive_connections=12,max_connections=30))
-    yield
-    await client.aclose()
+    global client, accepting
+    timeout = httpx.Timeout(10.0, connect=2.0, write=3.0, pool=1.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        queues.update({symbol: asyncio.Queue(maxsize=32) for symbol in SYMBOLS})
+        workers = [asyncio.create_task(sender(symbol)) for symbol in SYMBOLS]
+        accepting = True
+        try:
+            yield
+        finally:
+            accepting = False
+            try:
+                await asyncio.wait_for(asyncio.gather(*(q.join() for q in queues.values())), 25)
+            except asyncio.TimeoutError:
+                log.error("Shutdown drain timed out; check outstanding delivery receipts")
+            finally:
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                queues.clear()
 
 app=FastAPI(docs_url=None,redoc_url=None,lifespan=lifespan)
 
@@ -39,7 +58,7 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status":"ok","telegram_configured":bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"))}
+    return {"status":"ok","relay_version":"async-v2","telegram_configured":bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"))}
 
 def decimal(s):
     try:
@@ -112,37 +131,65 @@ def parse(body):
     if len(text)>4096: raise ValueError("Telegram message too long")
     return name,text
 
-async def telegram(text):
-    token=os.getenv("TELEGRAM_BOT_TOKEN","").strip()
-    chat=os.getenv("TELEGRAM_CHAT_ID","").strip()
-    if not token or not chat: raise HTTPException(503,"Telegram environment not configured")
-    url="https://api.telegram.org/bot"+token+"/sendMessage"
-    data={"chat_id":chat,"text":text,"disable_web_page_preview":True}
-    for attempt in range(2):
-        try:
-            res=await client.post(url,json=data)
-        except (httpx.ConnectError,httpx.ConnectTimeout) as exc:
-            if attempt==0:
-                await asyncio.sleep(.12)
-                continue
-            log.error("Telegram connection error: %s",type(exc).__name__)
-            raise HTTPException(502,"Telegram connection error") from exc
-        except (httpx.ReadTimeout,httpx.WriteTimeout) as exc:
-            log.error("Telegram delivery ambiguous on timeout: %s",type(exc).__name__)
-            raise HTTPException(504,"Telegram delivery not confirmed") from exc
-        if res.status_code in (429,500,502,503,504) and attempt==0:
-            await asyncio.sleep(min(float(res.headers.get("Retry-After","0.15")),0.3))
-            continue
-        if res.status_code!=200:
-            log.error("Telegram HTTP failure %s",res.status_code)
-            raise HTTPException(502,"Telegram HTTP "+str(res.status_code))
-        try: answer=res.json()
-        except ValueError: raise HTTPException(502,"Telegram invalid response")
-        if not answer.get("ok"): raise HTTPException(502,"Telegram did not accept message")
-        return
-    raise HTTPException(502,"Telegram retries exhausted")
+class DeliveryError(Exception):
+    def __init__(self, state, reason):
+        self.state = state
+        super().__init__(reason)
 
-@app.post("/webhook")
+async def telegram(text, deadline):
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    url = "https://api.telegram.org/bot" + token + "/sendMessage"
+    for attempt in range(3):
+        if time.monotonic() >= deadline:
+            raise DeliveryError("failed", "delivery window expired before send")
+        try:
+            response = await client.post(url, json={"chat_id": chat, "text": text,
+                                                    "disable_web_page_preview": True})
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            delay = 0.25 * (attempt + 1)
+        except httpx.RequestError as exc:
+            raise DeliveryError("unconfirmed", type(exc).__name__) from None
+        else:
+            try:
+                info = response.json()
+            except ValueError:
+                raise DeliveryError("unconfirmed", "invalid Telegram response") from None
+            if response.status_code == 200 and info.get("ok"):
+                return info["result"]["message_id"]
+            if response.status_code != 429 or info.get("ok") is not False:
+                state = "failed" if 400 <= response.status_code < 500 else "unconfirmed"
+                raise DeliveryError(state, f"Telegram HTTP {response.status_code}")
+            delay = max(1.0, float(info.get("parameters", {}).get("retry_after", 1)))
+        if attempt == 2 or time.monotonic() + delay >= deadline:
+            raise DeliveryError("failed", "connection or rate-limit retry budget exhausted")
+        await asyncio.sleep(delay)
+
+async def sender(symbol):
+    queue = queues[symbol]
+    while True:
+        key, output, created = await queue.get()
+        kind = "close" if output.startswith("/close") else "entry"
+        try:
+            message_id = await telegram(output, created + MAX_QUEUE_AGE)
+            state = "delivered"
+            log.info("Telegram accepted %s signal for %s event=%s message_id=%s",
+                     kind, symbol, key[:16], message_id)
+        except DeliveryError as exc:
+            state = exc.state
+            log.error("Telegram %s %s %s event=%s reason=%s", state, symbol, kind, key[:16], exc)
+        except asyncio.CancelledError:
+            log.error("Telegram unconfirmed %s %s event=%s shutdown", symbol, kind, key[:16])
+            raise
+        except Exception as exc:
+            state = "unconfirmed"
+            log.error("Telegram unconfirmed %s %s event=%s reason=%s",
+                      symbol, kind, key[:16], type(exc).__name__)
+        finally:
+            queue.task_done()
+        receipts[key] = (state, time.monotonic())
+
+@app.post("/webhook", status_code=202)
 async def webhook(request:Request):
     raw=await request.body()
     if len(raw)>12000: raise HTTPException(413,"Payload too large")
@@ -157,22 +204,21 @@ async def webhook(request:Request):
     except (UnicodeError,ValueError) as exc:
         log.warning("Rejected invalid webhook")
         raise HTTPException(400,str(exc)) from exc
-    identity=hashlib.sha256(message.encode("utf-8")).hexdigest()
-    now=time.monotonic()
-    async with guard:
-        for k,v in list(sent.items()):
-            if now-v>180: sent.pop(k,None)
-        if identity in sent or identity in inflight:
-            return {"status":"duplicate","symbol":symbol}
-        inflight.add(identity)
+    if not accepting or not all(os.getenv(k, "").strip() for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")):
+        raise HTTPException(503, "Relay unavailable")
+    key = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    for previous, (state, updated) in list(receipts.items()):
+        if state != "queued" and now - updated > DEDUP_SECONDS:
+            del receipts[previous]
+    if key in receipts:
+        return {"status": "duplicate", "delivery": receipts[key][0], "symbol": symbol}
+    # No await between the lookup and insertion: atomic on the single Uvicorn event loop.
     try:
-        async with symbol_locks[symbol]:
-            await telegram(output)
-    except Exception:
-        async with guard: inflight.discard(identity)
-        raise
-    async with guard:
-        inflight.discard(identity)
-        sent[identity]=time.monotonic()
-    log.info("Telegram accepted %s signal for %s","close" if output.startswith("/close") else "entry",symbol)
-    return {"status":"delivered","symbol":symbol}
+        queues[symbol].put_nowait((key, output, now))
+    except asyncio.QueueFull:
+        raise HTTPException(503, "Relay queue full") from None
+    receipts[key] = ("queued", now)
+    log.info("Queued %s signal for %s event=%s",
+             "close" if output.startswith("/close") else "entry", symbol, key[:16])
+    return {"status": "queued", "symbol": symbol}
