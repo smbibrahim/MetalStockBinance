@@ -21,6 +21,7 @@ META=re.compile(r"^__FB_([A-Z_]+)__=(.*)$")
 sent={}
 inflight=set()
 guard=asyncio.Lock()
+symbol_locks={s:asyncio.Lock() for s in ('XAUUSDT','XAGUSDT','TSLAUSDT','NVDAUSDT')}
 client=None
 
 @asynccontextmanager
@@ -165,7 +166,8 @@ async def webhook(request:Request):
             return {"status":"duplicate","symbol":symbol}
         inflight.add(identity)
     try:
-        await telegram(output)
+        async with symbol_locks[symbol]:
+            await telegram(output)
     except Exception:
         async with guard: inflight.discard(identity)
         raise
