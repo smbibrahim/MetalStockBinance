@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
 log=logging.getLogger("metal-stock-webhook")
 CLOSE=re.compile(r"^/close\s+#?(XAU/?USDT|XAG/?USDT|TSLA/?USDT|NVDA/?USDT)(?:\.P)?\s*$",re.I)
-SYMBOL=re.compile(r"(?m)^Symbol:\s*(XAU/?USDT(?:\.P)?|XAG/?USDT(?:\.P)?|TSLA/?USDT(?:\.P)?|NVDA/?USDT(?:\.P)?)\s*$",re.I)
+SYMBOL=re.compile(r"(?m)^Symbol:\s*#?(XAU/?USDT(?:\.P)?|XAG/?USDT(?:\.P)?|TSLA/?USDT(?:\.P)?|NVDA/?USDT(?:\.P)?)\s*$",re.I)
 ENTRY=re.compile(r"(?m)^\s*(?:🟢|🔴)?\s*(LONG|SHORT)\s+ENTRY\s*$",re.I)
 META=re.compile(r"^__FB_([A-Z_]+)__=(.*)$")
 # Each market has one sender so its alerts leave in arrival order.
@@ -133,7 +133,7 @@ def parse(body):
     name=match.group(1).upper().replace("/", "").removesuffix(".P")
     # Send a Cornix-normalized pair in the entry itself; retain the raw
     # normalized contract symbol internally for per-market queue ordering.
-    text=field(text,"Symbol",name.replace("USDT","/USDT"))
+    text=field(text,"Symbol","#"+name.replace("USDT","/USDT"))
     if any(not v or "{{" in v for v in fill.values()):
         raise ValueError("Unresolved TradingView placeholder")
     price_text=fill.get("FILL_PRICE","")
