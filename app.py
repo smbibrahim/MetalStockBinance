@@ -126,7 +126,7 @@ def parse(body):
     match=CLOSE.fullmatch(text)
     if match:
         name=match.group(1).upper()
-        return name,"/close #"+name
+        return name,"/close "+name
     match=SYMBOL.search(text)
     if not match or not ENTRY.search(text):
         raise ValueError("Unsupported entry or exit message")
