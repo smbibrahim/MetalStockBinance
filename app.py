@@ -78,10 +78,10 @@ async def test_telegram(token: str):
         raise HTTPException(503, "Relay unavailable")
     test_message_in_progress = True
     message = (
-        "✅ FalconBull Telegram Test\\n\\n"
-        "✅ Bot API accepted the channel message\\n"
-        "✅ Channel posting permission verified\\n"
-        "✅ Render-to-Telegram delivery successful\\n\\n"
+        "✅ FalconBull Telegram Test\n\n"
+        "✅ Bot API accepted the channel message\n"
+        "✅ Channel posting permission verified\n"
+        "✅ Render-to-Telegram delivery successful\n\n"
         "No trading command was sent."
     )
     try:
@@ -194,7 +194,7 @@ async def telegram(text, deadline):
                 return info["result"]["message_id"]
             if response.status_code != 429 or info.get("ok") is not False:
                 state = "failed" if 400 <= response.status_code < 500 else "unconfirmed"
-                description = re.sub(r"[\\r\\n]+", " ", str(info.get("description", "")))[:240]
+                description = re.sub(r"[\r\n]+", " ", str(info.get("description", "")))[:240]
                 reason = f"Telegram HTTP {response.status_code}"
                 if description:
                     reason += f": {description}"
