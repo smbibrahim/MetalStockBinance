@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal, InvalidOperation, localcontext
@@ -24,6 +25,8 @@ DEDUP_SECONDS = 180
 MAX_QUEUE_AGE = 30
 queues = {}
 receipts = {}
+test_message_sent = False
+test_message_in_progress = False
 accepting = False
 client = None
 logging.getLogger("httpx").setLevel(logging.WARNING)  # Bot URLs contain credentials.
@@ -59,6 +62,38 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status":"ok","relay_version":"async-v2","telegram_configured":bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"))}
+
+@app.get("/test-telegram/{token}", include_in_schema=False)
+async def test_telegram(token: str):
+    """Send one fixed, harmless channel test; never sends a trading/Cornix command."""
+    global test_message_sent, test_message_in_progress
+    expected = os.getenv("TEST_ENDPOINT_TOKEN", "").strip()
+    if not expected or not secrets.compare_digest(token, expected):
+        raise HTTPException(404, "Not found")
+    if test_message_sent:
+        return {"status": "already_sent"}
+    if test_message_in_progress:
+        raise HTTPException(409, "Test message already in progress")
+    if not accepting or not all(os.getenv(k, "").strip() for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")):
+        raise HTTPException(503, "Relay unavailable")
+    test_message_in_progress = True
+    message = (
+        "✅ FalconBull Telegram Test\\n\\n"
+        "✅ Bot API accepted the channel message\\n"
+        "✅ Channel posting permission verified\\n"
+        "✅ Render-to-Telegram delivery successful\\n\\n"
+        "No trading command was sent."
+    )
+    try:
+        message_id = await telegram(message, time.monotonic() + 20)
+    except DeliveryError as exc:
+        log.error("Telegram test failed reason=%s", exc)
+        raise HTTPException(502, f"Telegram test failed: {exc}") from exc
+    finally:
+        test_message_in_progress = False
+    test_message_sent = True
+    log.info("Telegram test accepted message_id=%s", message_id)
+    return {"status": "sent", "message_id": message_id}
 
 def decimal(s):
     try:
@@ -159,7 +194,11 @@ async def telegram(text, deadline):
                 return info["result"]["message_id"]
             if response.status_code != 429 or info.get("ok") is not False:
                 state = "failed" if 400 <= response.status_code < 500 else "unconfirmed"
-                raise DeliveryError(state, f"Telegram HTTP {response.status_code}")
+                description = re.sub(r"[\\r\\n]+", " ", str(info.get("description", "")))[:240]
+                reason = f"Telegram HTTP {response.status_code}"
+                if description:
+                    reason += f": {description}"
+                raise DeliveryError(state, reason)
             delay = max(1.0, float(info.get("parameters", {}).get("retry_after", 1)))
         if attempt == 2 or time.monotonic() + delay >= deadline:
             raise DeliveryError("failed", "connection or rate-limit retry budget exhausted")
